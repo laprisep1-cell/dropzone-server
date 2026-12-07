@@ -14,6 +14,8 @@ const clients = new Map();   // id -> client
 const parties = new Map();   // code -> party
 const matches = new Map();   // id -> match
 const pending = { solo: null, duo: null };
+const lobbies = new Map(); // 6-digit code -> private lobby
+const LOBBY_MAX = 16;
 let nextId = 1;
 
 const rid = () => (nextId++).toString(36) + Math.random().toString(36).slice(2, 6);
@@ -57,6 +59,40 @@ function soloParty(c, mode) { // a player queueing without a party gets a privat
   const p = parties.get(c.party); p.mode = mode || p.mode; return p;
 }
 
+/* ---------- private lobbies (6-digit code, owner starts, optional bots) ---------- */
+function newLobbyCode() { let c; do { c = String(100000 + Math.floor(Math.random() * 900000)); } while (lobbies.has(c)); return c; }
+function lobbyState(l) { return { t: 'lobby', code: l.code, owner: l.owner, bots: l.bots, mode: l.mode,
+  members: l.members.map(id => { const c = clients.get(id); return { id, name: c ? c.name : '?' }; }) }; }
+function broadcastLobby(l) { const s = JSON.stringify(lobbyState(l)); for (const id of l.members) send(clients.get(id), s); }
+function createLobby(c) { leaveLobby(c); const l = { code: newLobbyCode(), owner: c.id, members: [c.id], bots: false, mode: 'solo' }; lobbies.set(l.code, l); c.lobby = l.code; broadcastLobby(l); }
+function joinLobby(c, code) {
+  code = String(code || '').replace(/\D/g, '');
+  const l = lobbies.get(code);
+  if (!l) return send(c, { t: 'err', msg: 'No private lobby with that code.' });
+  if (l.members.includes(c.id)) return broadcastLobby(l);
+  if (l.members.length >= LOBBY_MAX) return send(c, { t: 'err', msg: 'That lobby is full.' });
+  leaveLobby(c); l.members.push(c.id); c.lobby = l.code; broadcastLobby(l);
+}
+function leaveLobby(c) {
+  const l = lobbies.get(c.lobby); c.lobby = null; if (!l) return;
+  l.members = l.members.filter(id => id !== c.id);
+  if (!l.members.length) { lobbies.delete(l.code); return; }
+  if (l.owner === c.id) l.owner = l.members[0];
+  broadcastLobby(l);
+}
+function startLobby(c) {
+  const l = lobbies.get(c.lobby);
+  if (!l) return; if (l.owner !== c.id) return send(c, { t: 'err', msg: 'Only the lobby owner can start.' });
+  const ids = l.members.filter(id => clients.get(id));
+  if (ids.length < 2 && !l.bots) return send(c, { t: 'err', msg: 'Need at least 2 players (or turn bots on).' });
+  for (const id of ids) { const x = clients.get(id); if (x.match) leaveMatch(x); }
+  // every player is their own team in solo; in duo, players are paired in join order
+  const parties = l.mode === 'duo'
+    ? ids.reduce((a, id, i) => { if (i % 2 === 0) a.push({ members: [id] }); else a[a.length - 1].members.push(id); return a; }, [])
+    : ids.map(id => ({ members: [id] }));
+  startMatch({ id: rid(), mode: l.mode, parties, private: true, noBots: !l.bots });
+}
+
 /* ---------- matchmaking ---------- */
 function humans(m) { return m.parties.reduce((a, p) => a + p.members.length, 0); }
 function queue(p) {
@@ -84,7 +120,7 @@ function queueStatus(m) {
   for (const p of m.parties) for (const id of p.members) send(clients.get(id), msg);
 }
 function startMatch(m) {
-  clearTimeout(m.timer); if (pending[m.mode] === m) pending[m.mode] = null;
+  clearTimeout(m.timer); if (!m.private && pending[m.mode] === m) pending[m.mode] = null;
   m.parties = m.parties.filter(p => p.members.some(id => clients.get(id)));
   if (!m.parties.length) return;
   // teams: solo = one per player; duo = one per party, lone duo players are paired together, any leftover gets a bot partner
@@ -97,7 +133,7 @@ function startMatch(m) {
   }
   const leftovers = players.filter(x => !x).length; // slots in a team that a bot should take
   const list = players.filter(Boolean).map(x => { const c = clients.get(x.id); return { id: x.id, team: x.team, name: c.name, outfit: c.outfit }; });
-  const nBots = Math.max(0, MATCH_SIZE - list.length);
+  const nBots = m.noBots ? 0 : Math.max(0, MATCH_SIZE - list.length);
   const botTeams = [];
   // bot partners for lone duo players first
   if (m.mode === 'duo') { const counts = {}; for (const pl of list) counts[pl.team] = (counts[pl.team] || 0) + 1; for (const t in counts) if (counts[t] === 1 && botTeams.length < nBots) botTeams.push(+t); }
@@ -105,6 +141,7 @@ function startMatch(m) {
   const match = { id: m.id, mode: m.mode, seed: Math.random() * 2 ** 31 | 0, players: list, botTeams, host: list[0].id, ids: new Set(list.map(x => x.id)), started: Date.now() };
   matches.set(match.id, match);
   for (const p of m.parties) { p.queued = false; }
+  if (m.private) { for (const pl of list) clients.get(pl.id).match = match.id; for (const id of match.ids) send(clients.get(id), JSON.stringify({ t: 'match', id: match.id, mode: match.mode, seed: match.seed, players: list, botTeams, host: match.host, private: true })); console.log(`private match ${match.id}: ${list.length} players + ${nBots} bots`); return; }
   for (const pl of list) { const c = clients.get(pl.id); c.match = match.id; }
   const msg = JSON.stringify({ t: 'match', id: match.id, mode: match.mode, seed: match.seed, players: list, botTeams, host: match.host });
   for (const id of match.ids) send(clients.get(id), msg);
@@ -128,9 +165,9 @@ const server = http.createServer((req, res) => {
 });
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 wss.on('connection', ws => {
-  const c = { id: rid(), ws, name: 'Player', outfit: 0, party: null, match: null, alive: true };
+  const c = { id: rid(), ws, name: 'Player', outfit: 0, party: null, lobby: null, match: null, alive: true };
   clients.set(c.id, c);
-  send(c, { t: 'welcome', id: c.id });
+  send(c, { t: 'welcome', id: c.id });if(process.env.DEBUG)console.log('open',c.id);
   ws.on('pong', () => { c.alive = true; });
   ws.on('message', raw => {
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
@@ -144,6 +181,11 @@ wss.on('connection', ws => {
       case 'queue': { if (c.match) leaveMatch(c); const p = parties.get(c.party) || soloParty(c, m.mode); if (p.leader !== c.id) return send(c, { t: 'err', msg: 'Only the party leader can start.' }); if (m.mode && p.members.length < 2) p.mode = m.mode; queue(p); break; }
       case 'unqueue': { const p = parties.get(c.party); if (p && p.queued) unqueue(p); break; }
       case 'leave': leaveMatch(c); break;
+      case 'lcreate': createLobby(c); break;
+      case 'ljoin': joinLobby(c, m.code); break;
+      case 'lleave': leaveLobby(c); break;
+      case 'lset': { const l = lobbies.get(c.lobby); if (l && l.owner === c.id) { if (typeof m.bots === 'boolean') l.bots = m.bots; if (m.mode === 'solo' || m.mode === 'duo') l.mode = m.mode; broadcastLobby(l); } break; }
+      case 'lstart': startLobby(c); break;
       default: { // in-match relay: st (player state), bs (bot snapshot, host only), ev (events; optional 'to')
         const mt = matches.get(c.match); if (!mt) return;
         if (m.t === 'bs' && mt.host !== c.id) return;
@@ -153,8 +195,8 @@ wss.on('connection', ws => {
       }
     }
   });
-  ws.on('close', () => { leaveMatch(c); leaveParty(c); clients.delete(c.id); });
+  ws.on('close', (code) => { if(process.env.DEBUG)console.log('close',c.id,code); leaveMatch(c); leaveParty(c); leaveLobby(c); clients.delete(c.id); });
 });
-setInterval(() => { for (const c of clients.values()) { if (!c.alive) { c.ws.terminate(); continue; } c.alive = false; try { c.ws.ping(); } catch (e) {} } }, 15000);
+setInterval(() => { for (const c of clients.values()) { if (!c.alive) { c.missed = (c.missed || 0) + 1; if (c.missed >= 3) { if(process.env.DEBUG)console.log('ping timeout',c.id); c.ws.terminate(); continue; } } else c.missed = 0; c.alive = false; try { c.ws.ping(); } catch (e) {} } }, 15000);
 setInterval(() => { for (const m of Object.values(pending)) if (m) queueStatus(m); }, 1000);
 server.listen(PORT, () => console.log(`Dropzone server listening on :${PORT}`));
