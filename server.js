@@ -6,7 +6,7 @@ const http = require('http');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 8080;
-const MATCH_SIZE = 40;
+const MATCH_SIZE = 80;
 const LOBBY_WAIT = +(process.env.LOBBY_WAIT || 15); // seconds a match waits for more players before starting
 const MAX_NAME = 16;
 
