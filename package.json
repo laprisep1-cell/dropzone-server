@@ -1,0 +1,9 @@
+{
+  "name": "dropzone-server",
+  "version": "1.0.0",
+  "description": "Game server for Dropzone Battle Royale: parties with invite codes, solo/duo matchmaking, 40-player matches filled with bots.",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "ws": "^8.18.0" }
+}
