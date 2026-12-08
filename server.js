@@ -41,7 +41,7 @@ const clean = s => String(s || '').replace(/[^\w \-.!?']/g, '').trim().slice(0, 
 /* ---------- parties ---------- */
 function partyState(p) {
   return { t: 'party', code: p.code, leader: p.leader, mode: p.mode, queued: !!p.queued,
-    members: p.members.map(id => { const c = clients.get(id); return { id, name: c ? c.name : '?' }; }) };
+    members: p.members.map(id => { const c = clients.get(id); return { id, name: c ? c.name : '?', outfit: c ? c.outfit : 0 }; }) };
 }
 function broadcastParty(p) { const s = JSON.stringify(partyState(p)); for (const id of p.members) send(clients.get(id), s); }
 function createParty(c) {
@@ -77,7 +77,7 @@ function soloParty(c, mode) { // a player queueing without a party gets a privat
 /* ---------- private lobbies (6-digit code, owner starts, optional bots) ---------- */
 function newLobbyCode() { let c; do { c = String(100000 + Math.floor(Math.random() * 900000)); } while (lobbies.has(c)); return c; }
 function lobbyState(l) { return { t: 'lobby', code: l.code, owner: l.owner, bots: l.bots, mode: l.mode,
-  members: l.members.map(id => { const c = clients.get(id); return { id, name: c ? c.name : '?' }; }) }; }
+  members: l.members.map(id => { const c = clients.get(id); return { id, name: c ? c.name : '?', outfit: c ? c.outfit : 0 }; }) }; }
 function broadcastLobby(l) { const s = JSON.stringify(lobbyState(l)); for (const id of l.members) send(clients.get(id), s); }
 function createLobby(c) { leaveLobby(c); const l = { code: newLobbyCode(), owner: c.id, members: [c.id], bots: false, mode: 'solo' }; lobbies.set(l.code, l); c.lobby = l.code; broadcastLobby(l); }
 function joinLobby(c, code) {
@@ -190,7 +190,7 @@ wss.on('connection', ws => {
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
     if (!m || typeof m.t !== 'string') return;
     switch (m.t) {
-      case 'hello': c.name = clean(m.name); c.outfit = m.outfit | 0; if (m.acct) { c.acct = cleanId(m.acct); const a = account(c); if (a) { a.name = c.name; save(); } send(c, { t: 'acct', stats: a }); } { const p = parties.get(c.party); if (p) broadcastParty(p); } break;
+      case 'hello': c.name = clean(m.name); c.outfit = m.outfit | 0; if (m.acct) { c.acct = cleanId(m.acct); const a = account(c); if (a) { a.name = c.name; save(); } send(c, { t: 'acct', stats: a }); } { const p = parties.get(c.party); if (p) broadcastParty(p); const l = lobbies.get(c.lobby); if (l) broadcastLobby(l); } break;
       case 'pcreate': createParty(c); break;
       case 'pjoin': joinParty(c, m.code); break;
       case 'pleave': leaveParty(c); break;
