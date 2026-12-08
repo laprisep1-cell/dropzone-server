@@ -102,12 +102,12 @@ function startLobby(c) {
   if (!l) return; if (l.owner !== c.id) return send(c, { t: 'err', msg: 'Only the lobby owner can start.' });
   const ids = l.members.filter(id => clients.get(id));
   if (ids.length < 2 && !l.bots) return send(c, { t: 'err', msg: 'Need at least 2 players (or turn bots on).' });
-  for (const id of ids) { const x = clients.get(id); if (x.match) leaveMatch(x); }
+  for (const id of ids) { const x = clients.get(id); if (x.match) leaveMatch(x); const p = parties.get(x.party); if (p && p.queued) { unqueue(p); broadcastParty(p); } }
   // every player is their own team in solo; in duo, players are paired in join order
-  const parties = l.mode === 'duo'
+  const teams = l.mode === 'duo'
     ? ids.reduce((a, id, i) => { if (i % 2 === 0) a.push({ members: [id] }); else a[a.length - 1].members.push(id); return a; }, [])
     : ids.map(id => ({ members: [id] }));
-  startMatch({ id: rid(), mode: l.mode, parties, private: true, noBots: !l.bots });
+  startMatch({ id: rid(), mode: l.mode, parties: teams, private: true, noBots: !l.bots });
 }
 
 /* ---------- matchmaking ---------- */
