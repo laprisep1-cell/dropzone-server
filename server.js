@@ -9,7 +9,7 @@ const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 8080;
 const MATCH_SIZE = 100;
-const LOBBY_WAIT = +(process.env.LOBBY_WAIT || 15); // seconds a match waits for more players before starting
+const LOBBY_WAIT = +(process.env.LOBBY_WAIT || 5); // seconds a match waits for more players before starting
 const MAX_NAME = 16;
 
 const clients = new Map();   // id -> client
