@@ -48,6 +48,7 @@ function joinParty(c, code) {
 function leaveParty(c) {
   const p = parties.get(c.party); c.party = null;
   if (!p) return;
+  send(c, { t: 'party', none: true });
   if (p.queued) unqueue(p);
   p.members = p.members.filter(id => id !== c.id);
   if (!p.members.length) { parties.delete(p.code); return; }
@@ -75,6 +76,7 @@ function joinLobby(c, code) {
 }
 function leaveLobby(c) {
   const l = lobbies.get(c.lobby); c.lobby = null; if (!l) return;
+  send(c, { t: 'lobby', none: true });
   l.members = l.members.filter(id => id !== c.id);
   if (!l.members.length) { lobbies.delete(l.code); return; }
   if (l.owner === c.id) l.owner = l.members[0];
