@@ -44,7 +44,7 @@ const clean = s => String(s || '').replace(/[^\w \-.!?']/g, '').trim().slice(0, 
 /* ---------- parties ---------- */
 function partyState(p) {
   return { t: 'party', code: p.code, leader: p.leader, mode: p.mode, queued: !!p.queued,
-    members: p.members.map(id => { const c = clients.get(id); return { id, name: c ? c.name : '?', outfit: c ? c.outfit : 0 }; }) };
+    members: p.members.map(id => { const c = clients.get(id); return { id, name: c ? c.name : '?', outfit: c ? c.outfit : 0, inMatch: !!(c && c.match) }; }).concat((p.off || []).map(o => ({ id: 'off:' + o.acct, name: o.name, outfit: o.outfit, offline: true }))) };
 }
 function broadcastParty(p) { const s = JSON.stringify(partyState(p)); for (const id of p.members) send(clients.get(id), s); }
 function createParty(c) {
@@ -57,7 +57,8 @@ function joinParty(c, code) {
   const p = parties.get(code);
   if (!p) return send(c, { t: 'err', msg: 'No party with that code.' });
   if (p.members.includes(c.id)) return broadcastParty(p);
-  if (p.members.length >= 2) return send(c, { t: 'err', msg: 'That party is full (duos are 2 players).' });
+  if (c.acct && p.off && p.off.some(o => o.acct === c.acct)) return rejoinParty(c, p);
+  if (p.members.length + (p.off ? p.off.length : 0) >= 2) return send(c, { t: 'err', msg: 'That party is full (duos are 2 players).' });
   if (p.queued) unqueue(p);
   leaveParty(c);
   p.members.push(c.id); c.party = p.code; p.mode = 'duo'; broadcastParty(p);
@@ -72,6 +73,30 @@ function leaveParty(c) {
   if (p.leader === c.id) p.leader = p.members[0];
   broadcastParty(p);
 }
+/* a dropped connection keeps its party seat for 10 minutes, tied to the account */
+const SEAT_MS = 10 * 60 * 1000;
+function holdSeat(c) {
+  const p = parties.get(c.party);
+  if (!p || !c.acct) return leaveParty(c);
+  if (p.queued) unqueue(p);
+  p.members = p.members.filter(id => id !== c.id); c.party = null;
+  p.off = (p.off || []).filter(o => o.acct !== c.acct); p.off.push({ acct: c.acct, name: c.name, outfit: c.outfit, at: Date.now() });
+  if (!p.members.length && !p.off.length) { parties.delete(p.code); return; }
+  if (p.leader === c.id) p.leader = p.members[0] || 'off:' + c.acct;
+  broadcastParty(p);
+  setTimeout(() => { if (!p.off) return; const before = p.off.length; p.off = p.off.filter(o => Date.now() - o.at < SEAT_MS); if (p.off.length !== before) { if (!p.members.length && !p.off.length) parties.delete(p.code); else { if (String(p.leader).startsWith('off:') && p.members[0]) p.leader = p.members[0]; broadcastParty(p); } } }, SEAT_MS + 1000);
+}
+function rejoinParty(c, p) {
+  if (c.party && c.party !== p.code) leaveParty(c);
+  p.off = (p.off || []).filter(o => o.acct !== c.acct);
+  if (!p.members.includes(c.id)) p.members.push(c.id);
+  c.party = p.code; if (!p.leader || String(p.leader).startsWith('off:')) p.leader = p.leader === 'off:' + c.acct ? c.id : (p.members[0]);
+  broadcastParty(p);
+  // if a mate is still in a match, offer to spectate it
+  const mate = p.members.map(id => clients.get(id)).find(x => x && x !== c && x.match && matches.get(x.match));
+  if (mate) send(c, { t: 'mateMatch', id: mate.match, name: mate.name });
+}
+function findSeat(c) { if (!c.acct) return null; for (const p of parties.values()) if (p.off && p.off.some(o => o.acct === c.acct)) return p; return null; }
 function soloParty(c, mode) { // a player queueing without a party gets a private one
   if (!parties.get(c.party)) createParty(c);
   const p = parties.get(c.party); p.mode = mode || p.mode; return p;
@@ -168,14 +193,15 @@ function startMatch(m) {
   console.log(`match ${match.id} ${match.mode}: ${list.length} players + ${nBots} bots`);
 }
 function leaveMatch(c) {
-  const m = matches.get(c.match); c.match = null;
+  const m = matches.get(c.match); c.match = null; c.spec = false;
+  { const p = parties.get(c.party); if (p && m) setTimeout(() => broadcastParty(p), 50); }
   if (m) setTimeout(() => { if (!m.ids.size) matches.delete(m.id); }, 60000);
   if (!m) return;
   m.ids.delete(c.id);
   const left = JSON.stringify({ t: 'left', id: c.id });
   for (const id of m.ids) send(clients.get(id), left);
   if (!m.ids.size) return;
-  if (m.host === c.id) { m.host = [...m.ids][0]; const h = JSON.stringify({ t: 'host', id: m.host }); for (const id of m.ids) send(clients.get(id), h); }
+  if (m.host === c.id) { m.host = [...m.ids].find(id => { const x = clients.get(id); return x && !x.spec; }) || [...m.ids][0]; const h = JSON.stringify({ t: 'host', id: m.host }); for (const id of m.ids) send(clients.get(id), h); }
 }
 
 /* ---------- connections ---------- */
@@ -193,12 +219,15 @@ wss.on('connection', ws => {
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
     if (!m || typeof m.t !== 'string') return;
     switch (m.t) {
-      case 'hello': c.name = clean(m.name); c.outfit = m.outfit | 0; if (m.acct) { c.acct = cleanId(m.acct); const a = account(c); if (a) { a.name = c.name; save(); } send(c, { t: 'acct', stats: pub(a), save: a && a.save || null }); } { const p = parties.get(c.party); if (p) broadcastParty(p); const l = lobbies.get(c.lobby); if (l) broadcastLobby(l); } break;
+      case 'hello': c.name = clean(m.name); c.outfit = m.outfit | 0; if (m.acct) { c.acct = cleanId(m.acct); const a = account(c); if (a) { a.name = c.name; save(); } send(c, { t: 'acct', stats: pub(a), save: a && a.save || null }); if (!c.party) { const seat = findSeat(c); if (seat) rejoinParty(c, seat); } } { const p = parties.get(c.party); if (p) broadcastParty(p); const l = lobbies.get(c.lobby); if (l) broadcastLobby(l); } break;
       case 'pcreate': createParty(c); break;
       case 'pjoin': joinParty(c, m.code); break;
       case 'pleave': leaveParty(c); break;
+      case 'spectate': { const mt = matches.get(m.id); const p = parties.get(c.party); if (!mt || !p || !p.members.some(id => { const x = clients.get(id); return x && x.match === mt.id; })) return send(c, { t: 'err', msg: 'That match has ended.' });
+        if (c.match) leaveMatch(c); c.match = mt.id; c.spec = true; mt.ids.add(c.id);
+        send(c, { t: 'match', id: mt.id, mode: mt.mode, seed: mt.seed, players: mt.players, botTeams: mt.botTeams, host: mt.host, spectate: true, elapsed: (Date.now() - mt.started) / 1000 }); break; }
       case 'mode': { const p = parties.get(c.party); if (p && p.leader === c.id && !p.queued) { p.mode = m.mode === 'solo' && p.members.length < 2 ? 'solo' : 'duo'; broadcastParty(p); } break; }
-      case 'queue': { if (c.match) leaveMatch(c); const p = parties.get(c.party) || soloParty(c, m.mode); if (p.leader !== c.id) return send(c, { t: 'err', msg: 'Only the party leader can start.' }); if (m.mode && p.members.length < 2) p.mode = m.mode; queue(p); break; }
+      case 'queue': { if (c.match) leaveMatch(c); const p = parties.get(c.party) || soloParty(c, m.mode); if (String(p.leader).startsWith('off:')) p.leader = c.id; if (p.leader !== c.id) return send(c, { t: 'err', msg: 'Only the party leader can start.' }); if (m.mode && p.members.length < 2) p.mode = m.mode; queue(p); break; }
       case 'unqueue': { const p = parties.get(c.party); if (p && p.queued) unqueue(p); break; }
       case 'leave': leaveMatch(c); break;
       case 'lb': send(c, leaderboard()); break;
@@ -211,7 +240,7 @@ wss.on('connection', ws => {
       case 'save': { const a = account(c); if (!a || !m.data || typeof m.data !== 'object') break; const d = {}; let n = 0;
         for (const k of Object.keys(m.data).slice(0, 40)) { if (!/^dz-[a-z0-9-]{1,20}$/.test(k)) continue; const v = String(m.data[k]).slice(0, 8000); n += v.length; if (n > 30000) break; d[k] = v; }
         a.save = { ts: Math.min(Date.now() + 6e4, +m.ts || Date.now()), data: d }; save(); break; }
-      case 'result': { // end-of-match report, checked against what the server saw
+      case 'result': { if (c.spec) break; // end-of-match report, checked against what the server saw
         const a = account(c); const mt = c.lastMatch && matches.get(c.lastMatch) || null; if (!a || c.reported === c.lastMatch) break; c.reported = c.lastMatch;
         const kills = Math.min(m.kills | 0, c.mkills || 0); const win = !!m.win && !c.died;
         a.matches++; a.kills += kills; if (win) a.wins++; a.best = Math.max(a.best || 0, kills); a.xp = Math.max(a.xp || 0, Math.min(5e7, m.xp | 0)); save();
@@ -235,7 +264,7 @@ wss.on('connection', ws => {
       }
     }
   });
-  ws.on('close', (code) => { if(process.env.DEBUG)console.log('close',c.id,code); leaveMatch(c); leaveParty(c); leaveLobby(c); clients.delete(c.id); });
+  ws.on('close', (code) => { if(process.env.DEBUG)console.log('close',c.id,code); leaveMatch(c); holdSeat(c); leaveLobby(c); clients.delete(c.id); });
 });
 setInterval(() => { for (const c of clients.values()) { if (!c.alive) { c.missed = (c.missed || 0) + 1; if (c.missed >= 3) { if(process.env.DEBUG)console.log('ping timeout',c.id); c.ws.terminate(); continue; } } else c.missed = 0; c.alive = false; try { c.ws.ping(); } catch (e) {} } }, 15000);
 setInterval(() => { for (const m of Object.values(pending)) if (m) queueStatus(m); }, 1000);
