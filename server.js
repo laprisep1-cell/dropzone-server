@@ -22,6 +22,7 @@ const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
 let accounts = {}; try { accounts = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')).accounts || {}; } catch (e) {}
 let saveT = null; function save() { if (saveT) return; saveT = setTimeout(() => { saveT = null; try { fs.writeFileSync(DATA_FILE, JSON.stringify({ accounts })); } catch (e) { console.log('save failed', e.message); } }, 3000); }
 const cleanId = s => String(s || '').replace(/[^a-z0-9-]/gi, '').slice(0, 40);
+function pub(a) { if (!a) return a; const { save, ...r } = a; return r; }
 function account(c) { if (!c.acct) return null; return accounts[c.acct] || (accounts[c.acct] = { name: c.name, wins: 0, kills: 0, matches: 0, xp: 0, best: 0, created: Date.now() }); }
 function leaderboard() { const all = Object.entries(accounts).map(([id, a]) => ({ name: a.name, wins: a.wins, kills: a.kills, matches: a.matches, xp: a.xp || 0 }));
   return { t: 'lb', wins: [...all].sort((a, b) => b.wins - a.wins || b.kills - a.kills).slice(0, 20), kills: [...all].sort((a, b) => b.kills - a.kills).slice(0, 20) }; }
@@ -190,7 +191,7 @@ wss.on('connection', ws => {
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
     if (!m || typeof m.t !== 'string') return;
     switch (m.t) {
-      case 'hello': c.name = clean(m.name); c.outfit = m.outfit | 0; if (m.acct) { c.acct = cleanId(m.acct); const a = account(c); if (a) { a.name = c.name; save(); } send(c, { t: 'acct', stats: a }); } { const p = parties.get(c.party); if (p) broadcastParty(p); const l = lobbies.get(c.lobby); if (l) broadcastLobby(l); } break;
+      case 'hello': c.name = clean(m.name); c.outfit = m.outfit | 0; if (m.acct) { c.acct = cleanId(m.acct); const a = account(c); if (a) { a.name = c.name; save(); } send(c, { t: 'acct', stats: pub(a), save: a && a.save || null }); } { const p = parties.get(c.party); if (p) broadcastParty(p); const l = lobbies.get(c.lobby); if (l) broadcastLobby(l); } break;
       case 'pcreate': createParty(c); break;
       case 'pjoin': joinParty(c, m.code); break;
       case 'pleave': leaveParty(c); break;
@@ -199,11 +200,14 @@ wss.on('connection', ws => {
       case 'unqueue': { const p = parties.get(c.party); if (p && p.queued) unqueue(p); break; }
       case 'leave': leaveMatch(c); break;
       case 'lb': send(c, leaderboard()); break;
+      case 'save': { const a = account(c); if (!a || !m.data || typeof m.data !== 'object') break; const d = {}; let n = 0;
+        for (const k of Object.keys(m.data).slice(0, 40)) { if (!/^dz-[a-z0-9-]{1,20}$/.test(k)) continue; const v = String(m.data[k]).slice(0, 8000); n += v.length; if (n > 30000) break; d[k] = v; }
+        a.save = { ts: Math.min(Date.now() + 6e4, +m.ts || Date.now()), data: d }; save(); break; }
       case 'result': { // end-of-match report, checked against what the server saw
         const a = account(c); const mt = c.lastMatch && matches.get(c.lastMatch) || null; if (!a || c.reported === c.lastMatch) break; c.reported = c.lastMatch;
         const kills = Math.min(m.kills | 0, c.mkills || 0); const win = !!m.win && !c.died;
         a.matches++; a.kills += kills; if (win) a.wins++; a.best = Math.max(a.best || 0, kills); a.xp = Math.max(a.xp || 0, Math.min(5e7, m.xp | 0)); save();
-        send(c, { t: 'acct', stats: a }); break; }
+        send(c, { t: 'acct', stats: pub(a) }); break; }
       case 'lcreate': createLobby(c); break;
       case 'ljoin': joinLobby(c, m.code); break;
       case 'lleave': leaveLobby(c); break;
