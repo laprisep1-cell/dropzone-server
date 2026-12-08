@@ -3,7 +3,7 @@
 Small Node.js WebSocket server for Dropzone online play:
 
 - **Parties with invite codes**: one player clicks *Create invite code*, the friend types the 6-letter code and clicks *Join* (duos = 2 players).
-- **Solo / Duo matchmaking**: a match waits up to 15 s for more players, holds up to 80, and the rest are filled with bots (simulated by the match host's browser).
+- **Solo / Duo matchmaking**: a match waits up to 15 s for more players, holds up to 100, and the rest are filled with bots (simulated by the match host's browser).
 - **Relays** player positions, shots, hits, deaths, loot, chests, building damage and the storm between everyone in a match.
 
 ## Run locally
