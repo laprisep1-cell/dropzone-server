@@ -3,6 +3,8 @@
 // - solo / duo matchmaking; matches hold up to 40, bots fill the rest (run by the match "host" client)
 // - relays player state, shots, hits, deaths and world events between players in a match
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 8080;
@@ -15,6 +17,18 @@ const parties = new Map();   // code -> party
 const matches = new Map();   // id -> match
 const pending = { solo: null, duo: null };
 const lobbies = new Map(); // 6-digit code -> private lobby
+/* ---------- accounts & leaderboard (saved to data.json; free hosts may wipe it on redeploy) ---------- */
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
+let accounts = {}; try { accounts = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')).accounts || {}; } catch (e) {}
+let saveT = null; function save() { if (saveT) return; saveT = setTimeout(() => { saveT = null; try { fs.writeFileSync(DATA_FILE, JSON.stringify({ accounts })); } catch (e) { console.log('save failed', e.message); } }, 3000); }
+const cleanId = s => String(s || '').replace(/[^a-z0-9-]/gi, '').slice(0, 40);
+function account(c) { if (!c.acct) return null; return accounts[c.acct] || (accounts[c.acct] = { name: c.name, wins: 0, kills: 0, matches: 0, xp: 0, best: 0, created: Date.now() }); }
+function leaderboard() { const all = Object.entries(accounts).map(([id, a]) => ({ name: a.name, wins: a.wins, kills: a.kills, matches: a.matches, xp: a.xp || 0 }));
+  return { t: 'lb', wins: [...all].sort((a, b) => b.wins - a.wins || b.kills - a.kills).slice(0, 20), kills: [...all].sort((a, b) => b.kills - a.kills).slice(0, 20) }; }
+/* ---------- anti-cheat: sanity checks on what clients report ---------- */
+const MAX_HIT = 220;           // biggest legit single hit (sniper headshot, legendary)
+const MAX_HITS_PER_SEC = 25;   // across all targets
+const MAX_SPEED = 80;          // m/s (jump pads/shockwaves included)
 const LOBBY_MAX = 16;
 let nextId = 1;
 
@@ -143,8 +157,8 @@ function startMatch(m) {
   const match = { id: m.id, mode: m.mode, seed: Math.random() * 2 ** 31 | 0, players: list, botTeams, host: list[0].id, ids: new Set(list.map(x => x.id)), started: Date.now() };
   matches.set(match.id, match);
   for (const p of m.parties) { p.queued = false; }
-  if (m.private) { for (const pl of list) clients.get(pl.id).match = match.id; for (const id of match.ids) send(clients.get(id), JSON.stringify({ t: 'match', id: match.id, mode: match.mode, seed: match.seed, players: list, botTeams, host: match.host, private: true })); console.log(`private match ${match.id}: ${list.length} players + ${nBots} bots`); return; }
-  for (const pl of list) { const c = clients.get(pl.id); c.match = match.id; }
+  if (m.private) { for (const pl of list) { const x = clients.get(pl.id); x.match = match.id; x.lastMatch = match.id; x.mkills = 0; x.died = false; x.lp = null; } for (const id of match.ids) send(clients.get(id), JSON.stringify({ t: 'match', id: match.id, mode: match.mode, seed: match.seed, players: list, botTeams, host: match.host, private: true })); console.log(`private match ${match.id}: ${list.length} players + ${nBots} bots`); return; }
+  for (const pl of list) { const c = clients.get(pl.id); c.match = match.id; c.lastMatch = match.id; c.mkills = 0; c.died = false; c.lp = null; }
   const msg = JSON.stringify({ t: 'match', id: match.id, mode: match.mode, seed: match.seed, players: list, botTeams, host: match.host });
   for (const id of match.ids) send(clients.get(id), msg);
   for (const p of m.parties) broadcastParty(p);
@@ -152,11 +166,12 @@ function startMatch(m) {
 }
 function leaveMatch(c) {
   const m = matches.get(c.match); c.match = null;
+  if (m) setTimeout(() => { if (!m.ids.size) matches.delete(m.id); }, 60000);
   if (!m) return;
   m.ids.delete(c.id);
   const left = JSON.stringify({ t: 'left', id: c.id });
   for (const id of m.ids) send(clients.get(id), left);
-  if (!m.ids.size) { matches.delete(m.id); return; }
+  if (!m.ids.size) return;
   if (m.host === c.id) { m.host = [...m.ids][0]; const h = JSON.stringify({ t: 'host', id: m.host }); for (const id of m.ids) send(clients.get(id), h); }
 }
 
@@ -175,7 +190,7 @@ wss.on('connection', ws => {
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
     if (!m || typeof m.t !== 'string') return;
     switch (m.t) {
-      case 'hello': c.name = clean(m.name); c.outfit = m.outfit | 0; { const p = parties.get(c.party); if (p) broadcastParty(p); } break;
+      case 'hello': c.name = clean(m.name); c.outfit = m.outfit | 0; if (m.acct) { c.acct = cleanId(m.acct); const a = account(c); if (a) { a.name = c.name; save(); } send(c, { t: 'acct', stats: a }); } { const p = parties.get(c.party); if (p) broadcastParty(p); } break;
       case 'pcreate': createParty(c); break;
       case 'pjoin': joinParty(c, m.code); break;
       case 'pleave': leaveParty(c); break;
@@ -183,6 +198,12 @@ wss.on('connection', ws => {
       case 'queue': { if (c.match) leaveMatch(c); const p = parties.get(c.party) || soloParty(c, m.mode); if (p.leader !== c.id) return send(c, { t: 'err', msg: 'Only the party leader can start.' }); if (m.mode && p.members.length < 2) p.mode = m.mode; queue(p); break; }
       case 'unqueue': { const p = parties.get(c.party); if (p && p.queued) unqueue(p); break; }
       case 'leave': leaveMatch(c); break;
+      case 'lb': send(c, leaderboard()); break;
+      case 'result': { // end-of-match report, checked against what the server saw
+        const a = account(c); const mt = c.lastMatch && matches.get(c.lastMatch) || null; if (!a || c.reported === c.lastMatch) break; c.reported = c.lastMatch;
+        const kills = Math.min(m.kills | 0, c.mkills || 0); const win = !!m.win && !c.died;
+        a.matches++; a.kills += kills; if (win) a.wins++; a.best = Math.max(a.best || 0, kills); a.xp = Math.max(a.xp || 0, Math.min(5e7, m.xp | 0)); save();
+        send(c, { t: 'acct', stats: a }); break; }
       case 'lcreate': createLobby(c); break;
       case 'ljoin': joinLobby(c, m.code); break;
       case 'lleave': leaveLobby(c); break;
@@ -191,6 +212,11 @@ wss.on('connection', ws => {
       default: { // in-match relay: st (player state), bs (bot snapshot, host only), ev (events; optional 'to')
         const mt = matches.get(c.match); if (!mt) return;
         if (m.t === 'bs' && mt.host !== c.id) return;
+        if (m.t === 'st' && Array.isArray(m.p)) { const now = Date.now(); if (c.lp && !c.lpBus) { const dt = (now - c.lpT) / 1000, d = Math.hypot(m.p[0] - c.lp[0], m.p[2] - c.lp[2]); if (dt > 0.05 && d / dt > MAX_SPEED && !m.b) { c.flags = (c.flags || 0) + 1; return; } } c.lp = m.p; c.lpT = now; c.lpBus = !!m.b; }
+        if (m.t === 'ev' && m.e === 'hit') { const now = Date.now(); c.hitWin = (c.hitWin || []).filter(t => now - t < 1000); c.hitWin.push(now);
+          if (!(m.d > 0) || m.d > MAX_HIT || c.hitWin.length > MAX_HITS_PER_SEC || c.died) { c.flags = (c.flags || 0) + 1; return; }
+          const v = clients.get(m.v); if (v && v.lp && c.lp && Math.hypot(v.lp[0] - c.lp[0], v.lp[2] - c.lp[2]) > 450) { c.flags = (c.flags || 0) + 1; return; } }
+        if (m.t === 'ev' && m.e === 'dead') { if (m.v === c.id) c.died = true; const k = clients.get(m.k); if (k && mt.ids.has(k.id) && m.v !== k.id) k.mkills = (k.mkills || 0) + 1; }
         m.f = c.id; const out = JSON.stringify(m);
         if (m.to) { if (mt.ids.has(m.to)) send(clients.get(m.to), out); }
         else for (const id of mt.ids) if (id !== c.id) send(clients.get(id), out);
