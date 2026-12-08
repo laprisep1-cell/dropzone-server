@@ -23,8 +23,10 @@ let accounts = {}; try { accounts = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'
 let saveT = null; function save() { if (saveT) return; saveT = setTimeout(() => { saveT = null; try { fs.writeFileSync(DATA_FILE, JSON.stringify({ accounts })); } catch (e) { console.log('save failed', e.message); } }, 3000); }
 const cleanId = s => String(s || '').replace(/[^a-z0-9-]/gi, '').slice(0, 40);
 function pub(a) { if (!a) return a; const { save, ...r } = a; return r; }
-function account(c) { if (!c.acct) return null; return accounts[c.acct] || (accounts[c.acct] = { name: c.name, wins: 0, kills: 0, matches: 0, xp: 0, best: 0, created: Date.now() }); }
-function leaderboard() { const all = Object.entries(accounts).map(([id, a]) => ({ name: a.name, wins: a.wins, kills: a.kills, matches: a.matches, xp: a.xp || 0 }));
+function newUid() { const used = new Set(Object.values(accounts).map(a => a.uid)); let u; do { u = String(100000 + Math.floor(Math.random() * 900000)); } while (used.has(u)); return u; }
+for (const a of Object.values(accounts)) if (!a.uid) { a.uid = newUid(); save(); }
+function account(c) { if (!c.acct) return null; let a = accounts[c.acct]; if (!a) { a = accounts[c.acct] = { uid: newUid(), name: c.name, wins: 0, kills: 0, matches: 0, xp: 0, best: 0, created: Date.now() }; save(); } else if (!a.uid) { a.uid = newUid(); save(); } return a; }
+function leaderboard() { const all = Object.entries(accounts).map(([id, a]) => ({ uid: a.uid || '', name: a.name, wins: a.wins, kills: a.kills, matches: a.matches, xp: a.xp || 0 }));
   return { t: 'lb', wins: [...all].sort((a, b) => b.wins - a.wins || b.kills - a.kills).slice(0, 20), kills: [...all].sort((a, b) => b.kills - a.kills).slice(0, 20) }; }
 /* ---------- anti-cheat: sanity checks on what clients report ---------- */
 const MAX_HIT = 220;           // biggest legit single hit (sniper headshot, legendary)
