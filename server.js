@@ -202,6 +202,12 @@ wss.on('connection', ws => {
       case 'unqueue': { const p = parties.get(c.party); if (p && p.queued) unqueue(p); break; }
       case 'leave': leaveMatch(c); break;
       case 'lb': send(c, leaderboard()); break;
+      case 'chat': { const now = Date.now(); if (now - (c.chatT || 0) < 600) break; c.chatT = now;
+        const msg = String(m.msg || '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 140); if (!msg) break;
+        const to = new Set(); const p = parties.get(c.party); if (p) p.members.forEach(id => to.add(id)); const l = lobbies.get(c.lobby); if (l) l.members.forEach(id => to.add(id));
+        if (!to.size) to.add(c.id); const a = c.acct && accounts[c.acct];
+        const out = { t: 'chat', name: c.name, uid: a && a.uid || '', msg, from: c.id };
+        for (const id of to) { const x = clients.get(id); if (x) send(x, out); } break; }
       case 'save': { const a = account(c); if (!a || !m.data || typeof m.data !== 'object') break; const d = {}; let n = 0;
         for (const k of Object.keys(m.data).slice(0, 40)) { if (!/^dz-[a-z0-9-]{1,20}$/.test(k)) continue; const v = String(m.data[k]).slice(0, 8000); n += v.length; if (n > 30000) break; d[k] = v; }
         a.save = { ts: Math.min(Date.now() + 6e4, +m.ts || Date.now()), data: d }; save(); break; }
